@@ -5,13 +5,14 @@ Migration script to migrate from Snapshot persistence to Persist SQLite Plugin.
 
 import argparse
 import base64
+import math
 import json
 import shutil
 import sqlite3
 import subprocess
 import sys
 from pathlib import Path  # use Path to be able to handle Windows as well
-from typing import Self
+# from typing import Self
 
 
 # Snapshot persistence
@@ -36,7 +37,6 @@ class SQLite3Persistence:
         self.__store_id_topic_map: dict[int, str] = {}
         self.__db_path: Path = Path(__file__).parent.resolve() / "mosquitto.sqlite3"
         self.__conn: sqlite3.Connection = None
-        self.__cursor: sqlite3.Cursor = None
 
         self.__init_db()
 
@@ -44,9 +44,6 @@ class SQLite3Persistence:
         self.__close_db()
 
     def __close_db(self):
-        if self.__cursor is not None:
-            self.__cursor.close()
-
         if self.__conn is not None:
             self.__conn.commit()
             self.__conn.close()
@@ -59,16 +56,14 @@ class SQLite3Persistence:
     def __init_db(self):
         try:
             self.__conn = sqlite3.connect(self.__db_path)
-            self.__cursor = self.__conn.cursor()
 
             self.__create_tables()
-            self.__create_indices()
         except sqlite3.Error as err:
             print(f"Error during SQLite3 DB initialization. Reason: {str(err)}")
             self.__on_error()
 
     def __create_clients_table(self):
-        self.__cursor.execute(
+        self.__conn.execute(
             "CREATE TABLE IF NOT EXISTS clients "
             "("
             "client_id TEXT PRIMARY KEY,"
@@ -86,7 +81,7 @@ class SQLite3Persistence:
         )
 
     def __create_client_msgs_table(self):
-        self.__cursor.execute(
+        self.__conn.execute(
             "CREATE TABLE IF NOT EXISTS client_msgs "
             "("
             "client_id TEXT NOT NULL,"
@@ -108,7 +103,7 @@ class SQLite3Persistence:
         )
 
     def __create_base_msgs_table(self):
-        self.__cursor.execute(
+        self.__conn.execute(
             "CREATE TABLE IF NOT EXISTS base_msgs "
             "("
             "store_id INT64 PRIMARY KEY,"
@@ -127,7 +122,7 @@ class SQLite3Persistence:
         )
 
     def __create_retains_table(self):
-        self.__cursor.execute(
+        self.__conn.execute(
             "CREATE TABLE IF NOT EXISTS retains "
             "("
             "topic STRING PRIMARY KEY,"
@@ -138,7 +133,7 @@ class SQLite3Persistence:
         )
 
     def __create_subscriptions_table(self):
-        self.__cursor.execute(
+        self.__conn.execute(
             "CREATE TABLE IF NOT EXISTS subscriptions "
             "("
             "client_id TEXT NOT NULL,"
@@ -150,7 +145,7 @@ class SQLite3Persistence:
         )
 
     def __create_version_info_table(self):
-        self.__cursor.execute(
+        self.__conn.execute(
             "CREATE TABLE IF NOT EXISTS version_info "
             "("
             "component TEXT NOT NULL,"
@@ -169,19 +164,21 @@ class SQLite3Persistence:
         self.__create_version_info_table()
 
     def __create_indices(self):
-        self.__cursor.execute(
+        print(f"Creating indices")        
+        self.__conn.execute(
             "CREATE INDEX IF NOT EXISTS client_msgs_client_id ON client_msgs(client_id);"
         )
-        self.__cursor.execute("DROP INDEX IF EXISTS client_msgs_store_id;")
-        self.__cursor.execute(
+        self.__conn.execute("DROP INDEX IF EXISTS client_msgs_store_id;")
+        self.__conn.execute(
             "CREATE INDEX IF NOT EXISTS client_msgs_store_id ON client_msgs(store_id,client_id);"
         )
-        self.__cursor.execute(
+        self.__conn.execute(
             "CREATE INDEX IF NOT EXISTS retains_storeid ON retains(store_id);"
         )
 
     def __add_clients(self, clients: list[dict]):
-        self.__cursor.executemany(
+        print(f"Migrating {len(clients)} clients")        
+        self.__conn.executemany(
             "INSERT OR REPLACE INTO clients "
             "(client_id, username, connection_time, will_delay_time, session_expiry_time, "
             "listener_port, max_packet_size, max_qos, retain_available, "
@@ -206,8 +203,9 @@ class SQLite3Persistence:
         )
 
     def __add_client_msgs(self, client_msgs: list[dict]):
+        print(f"Migrating {len(client_msgs)} client messages")        
         for cmsg_counter, client_msg in enumerate(client_msgs, start=1):
-            self.__cursor.execute(
+            self.__conn.execute(
                 "INSERT INTO client_msgs "
                 "(client_id,cmsg_id,store_id,dup,direction,mid,qos,"
                 "retain,state,subscription_identifier) "
@@ -227,12 +225,19 @@ class SQLite3Persistence:
             )
 
     def __add_base_msgs(self, base_msgs: list[dict]):
+        print(f"Migrating {len(base_msgs)} base messages")
+        message_count = [0 for i in range(10)]
+        
         for base_msg in base_msgs:
             self.__store_id_topic_map.update({base_msg["storeid"]: base_msg["topic"]})
 
             payload = base64.b64decode(base_msg["payload"]) if "payload" in base_msg else None
-
-            self.__cursor.execute(
+            message_count[int(math.log10(len(payload))) if payload is not None and len(payload) > 0 else 0] += 1
+                
+            properties = json.dumps(base_msg["properties"]) if "properties" in base_msg else None
+            
+            
+            self.__conn.execute(
                 "INSERT INTO base_msgs "
                 "(store_id, expiry_time, topic, payload, source_id, source_username, "
                 "payloadlen, source_mid, source_port, qos, retain, properties) "
@@ -241,20 +246,25 @@ class SQLite3Persistence:
                     base_msg["storeid"],
                     base_msg["expiry-time"],
                     base_msg["topic"],
-                    payload if "payload" in base_msg else None,
+                    payload,
                     base_msg["clientid"] if "clientid" in base_msg else None,
                     base_msg["username"] if "username" in base_msg else None,
-                    len(payload) if "username" in base_msg else 0,
+                    len(payload) if "payload" in base_msg else 0,
                     base_msg["source-mid"],
                     base_msg["source-port"],
                     base_msg["qos"],
                     base_msg["retain"],
-                    base_msg["properties"] if "properties" in base_msg else None,
+                    properties,
                 ),
             )
+        print(f"Message size stats")
+        for i in range(10):
+            if message_count[i] > 0:
+                print(f"size ~ {pow(10,i)}: {message_count[i]}")
 
     def __add_subscriptions(self, subscriptions: list[dict]):
-        self.__cursor.executemany(
+        print(f"Migrating {len(subscriptions)} subscriptions")
+        self.__conn.executemany(
             "INSERT OR REPLACE INTO subscriptions "
             "(client_id, topic, subscription_options, subscription_identifier) "
             "VALUES (?,?,?,?)",
@@ -270,7 +280,8 @@ class SQLite3Persistence:
         )
 
     def __add_retained_messages(self, retained_messages: list[dict]):
-        self.__cursor.executemany(
+        print(f"Migrating {len(retained_messages)} retained messages")
+        self.__conn.executemany(
             "INSERT OR REPLACE INTO retains (topic, store_id) VALUES(?,?)",
             [
                 (
@@ -283,7 +294,7 @@ class SQLite3Persistence:
 
     def migrate_to_persist_sqlite(
         self, snapshot_persistence: SnapshotPersistence
-    ) -> Self:
+    ):
         try:
             # self.__add_base_msgs must be executed before self.__add_retained_messages gets invoked
             self.__add_base_msgs(snapshot_persistence.base_messages)
@@ -291,6 +302,7 @@ class SQLite3Persistence:
             self.__add_subscriptions(snapshot_persistence.subscriptions)
             self.__add_clients(snapshot_persistence.clients)
             self.__add_client_msgs(snapshot_persistence.client_messages)
+            self.__create_indices()
         except (sqlite3.Error, TypeError) as err:
             print(f"Error during SQLite3 DB creation. Reason: {str(err)}")
             self.__on_error()
